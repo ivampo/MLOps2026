@@ -20,6 +20,7 @@ exporters:
     tls:
       insecure: true
     retry_on_failure:
+      max_interval: 5s
       max_elapsed_time: 10s
     sending_queue:
       queue_size: 256

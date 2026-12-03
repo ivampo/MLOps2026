@@ -5,7 +5,7 @@
       "orgId": 1,
       "name": "pipeline",
       "folder": "MLOps",
-      "interval": "5s",
+      "interval": "10s",
       "rules": [
         {
           "uid": "queue-full",
