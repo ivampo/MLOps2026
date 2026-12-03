@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from mlops.config import get_config
 from mlops.db import get_engine
 from mlops.schemas import TaskResult
+from mlops.telemetry import operation
 
 metadata = MetaData()
 
@@ -53,8 +54,9 @@ async def save_result(
         .returning(task_results.c.task_id)
     )
 
-    async with engine.begin() as connection:
-        inserted_id = await connection.scalar(statement)
+    with operation("db.write_result", attributes={"db.system": "postgresql"}):
+        async with engine.begin() as connection:
+            inserted_id = await connection.scalar(statement)
 
     return inserted_id is not None
 
@@ -65,8 +67,9 @@ async def get_result(
 ) -> TaskResult | None:
     statement = select(task_results.c.result).where(task_results.c.task_id == task_id)
 
-    async with engine.connect() as connection:
-        payload = await connection.scalar(statement)
+    with operation("db.read_result", attributes={"db.system": "postgresql"}):
+        async with engine.connect() as connection:
+            payload = await connection.scalar(statement)
 
     if payload is None:
         return None

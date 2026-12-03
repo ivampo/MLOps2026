@@ -1,4 +1,4 @@
-FROM python:3.12-slim-trixie AS builder
+FROM python:3.12.12-slim-trixie AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.12.18 /uv /uvx /bin/
 
@@ -15,7 +15,7 @@ COPY src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     UV_COMPILE_BYTECODE=0 uv sync --locked --no-dev --no-editable
 
-FROM python:3.12-slim-trixie
+FROM python:3.12.12-slim-trixie
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONUNBUFFERED=1
@@ -26,6 +26,8 @@ RUN useradd --system --create-home app \
 
 WORKDIR /app
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
+
+COPY --chown=app:app logging.json /app/logging.json
 
 USER app
 EXPOSE 8000

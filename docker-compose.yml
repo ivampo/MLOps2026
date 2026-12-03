@@ -8,6 +8,16 @@ x-python: &python
     POSTGRES_HOST: db
     MLFLOW_TRACKING_URI: http://mlflow:5000
     RABBITMQ_HOST: rabbitmq
+    OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-true}
+    OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4318}
+    OTEL_EXPORTER_OTLP_TIMEOUT: "1"
+    OTEL_METRIC_EXPORT_INTERVAL: "5000"
+    OTEL_METRIC_EXPORT_TIMEOUT: "1500"
+    OTEL_BSP_MAX_QUEUE_SIZE: "1024"
+    OTEL_BSP_SCHEDULE_DELAY: "1000"
+    OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-parentbased_always_on}
+    OTEL_SERVICE_VERSION: "0.3.0"
+    OTEL_DEPLOYMENT_ENVIRONMENT: dev
     OMP_NUM_THREADS: "1"
     OPENBLAS_NUM_THREADS: "1"
     MKL_NUM_THREADS: "1"
@@ -21,7 +31,7 @@ x-python: &python
 services:
   db:
     init: true
-    image: postgres:16-alpine
+    image: postgres:16.4-alpine
     env_file:
       - .env
     volumes:
@@ -85,6 +95,9 @@ services:
 
   app:
     <<: *python
+    environment:
+      <<: *python-environment
+      OTEL_SERVICE_NAME: api
     depends_on:
       mlflow:
         condition: service_healthy
@@ -109,7 +122,10 @@ services:
 
   worker:
     <<: *python
-    command: ["uvicorn", "mlops.worker:worker_factory", "--factory", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      <<: *python-environment
+      OTEL_SERVICE_NAME: worker
+    command: ["uvicorn", "mlops.worker:worker_factory", "--factory", "--host", "0.0.0.0", "--port", "8001", "--no-access-log", "--log-config", "/app/logging.json"]
     depends_on:
       db:
         condition: service_healthy
@@ -133,6 +149,9 @@ services:
 
   source:
     <<: *python
+    environment:
+      <<: *python-environment
+      OTEL_SERVICE_NAME: source
     command: ["mlops-source", "--count", "100"]
     profiles: ["tools"]
     depends_on:
@@ -141,7 +160,7 @@ services:
 
   rabbitmq:
     init: true
-    image: rabbitmq:4-management
+    image: rabbitmq:4.0.5-management-alpine
     hostname: rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:?Set RABBITMQ_USER in .env}
@@ -153,6 +172,7 @@ services:
       - "127.0.0.1:15672:15672"
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
+      - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
     networks:
       - backend
     healthcheck:

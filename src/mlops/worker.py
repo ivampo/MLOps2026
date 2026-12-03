@@ -4,13 +4,16 @@ import time
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from contextvars import copy_context
 from datetime import UTC, datetime
 from typing import Annotated
+from uuid import uuid4
 
 from faststream import Context, ContextRepo
 from faststream.asgi import AsgiFastStream, make_ping_asgi
 from faststream.middlewares import AckPolicy
 from faststream.rabbit import RabbitMessage
+from opentelemetry import propagate, trace
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -22,20 +25,42 @@ from mlops.messaging import create_broker, declare_queues, get_task_queue, publi
 from mlops.model import LoadedModel, load_model
 from mlops.schemas import TaskMessage, TaskResult
 from mlops.storage import get_result, init_storage, next_attempt, save_result
+from mlops.telemetry import (
+    attempt_context,
+    attempt_number,
+    instruments,
+    operation,
+    record_error,
+    safe_exception,
+    setup_telemetry,
+    shutdown_telemetry,
+    task_context,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def predict(task: TaskMessage, model: LoadedModel, delay: float) -> TaskResult:
-    started = time.perf_counter()
-    time.sleep(delay)
-    predictions = model.predict(task.samples)
-    return TaskResult(
-        model=model.info,
-        predictions=predictions,
-        processing_ms=round((time.perf_counter() - started) * 1000, 2),
-        total_ms=round((datetime.now(UTC) - task.submitted_at).total_seconds() * 1000, 2),
-    )
+    with operation(
+        "inference",
+        attributes={
+            "model.alias": model.info.alias or "",
+            "model.version": model.info.version,
+            "delivery.attempt": attempt_number.get() or 1,
+        },
+    ):
+        started = time.perf_counter()
+        try:
+            time.sleep(delay)
+            predictions = model.predict(task.samples)
+            return TaskResult(
+                model=model.info,
+                predictions=predictions,
+                processing_ms=round((time.perf_counter() - started) * 1000, 2),
+                total_ms=round((datetime.now(UTC) - task.submitted_at).total_seconds() * 1000, 2),
+            )
+        finally:
+            instruments.inference.record(time.perf_counter() - started)
 
 
 def create_worker(config: Config) -> AsgiFastStream:
@@ -57,6 +82,7 @@ def create_worker(config: Config) -> AsgiFastStream:
         finally:
             await asyncio.to_thread(executor.shutdown, wait=True)
             await engine.dispose()
+            logger.info("graceful shutdown completed")
 
     app = AsgiFastStream(
         broker,
@@ -78,7 +104,76 @@ def create_worker(config: Config) -> AsgiFastStream:
             message_id=message.message_id,
             headers={**message.headers, "failure": reason[:1000]},
         )
-        logger.warning("task sent to DLQ", extra={"fields": {"reason": reason[:1000]}})
+        instruments.processed.add(1, {"result": "dlq"})
+        trace.get_current_span().add_event("dlq", {"delivery.attempt": attempt_number.get() or 1})
+        logger.error("task sent to DLQ")
+
+    async def process_task(
+        task: TaskMessage,
+        message: RabbitMessage,
+        engine: AsyncEngine,
+        executor: ThreadPoolExecutor,
+        model: LoadedModel,
+    ) -> None:
+        response = None
+        attempt = 0
+        while True:
+            try:
+                if await get_result(engine, task.task_id) is not None:
+                    instruments.processed.add(1, {"result": "duplicate"})
+                    logger.info("task already completed")
+                    return
+                if response is None:
+                    attempt = await next_attempt(engine, task.task_id)
+                    with (
+                        attempt_context(attempt),
+                        operation("attempt", attributes={"delivery.attempt": attempt}) as span,
+                    ):
+                        if attempt > config.max_attempts:
+                            await dead_letter(
+                                message, "attempt limit reached (including redeliveries)"
+                            )
+                            return
+                        try:
+                            context = copy_context()
+                            response = await asyncio.get_running_loop().run_in_executor(
+                                executor, context.run, predict, task, model, config.inference_delay
+                            )
+                        except Exception as error:
+                            record_error(span, error)
+                            instruments.processed.add(1, {"result": "error"})
+                            logger.error("inference failed", exc_info=safe_exception(error))
+                            if attempt >= config.max_attempts:
+                                await dead_letter(message, str(error))
+                                return
+                            span.add_event("retry", {"delivery.attempt": attempt})
+                            await asyncio.sleep(config.retry_delay)
+                            continue
+                inserted = await save_result(engine, task.task_id, response)
+                instruments.processed.add(1, {"result": "ok" if inserted else "duplicate"})
+                if inserted:
+                    instruments.task_duration.record(
+                        max(0, (datetime.now(UTC) - task.submitted_at).total_seconds())
+                    )
+                logger.info(
+                    "task completed",
+                    extra={
+                        "fields": {
+                            "task_id": str(task.task_id),
+                            "attempt": attempt,
+                            "processing_ms": response.processing_ms,
+                            "total_ms": response.total_ms,
+                        }
+                    },
+                )
+                return
+            except (SQLAlchemyError, OSError, TimeoutError) as error:
+                current = trace.get_current_span()
+                record_error(current, error)
+                current.add_event("storage.retry", {"delivery.attempt": attempt})
+                with attempt_context(attempt):
+                    logger.error("storage unavailable; retrying", exc_info=safe_exception(error))
+                await asyncio.sleep(config.retry_delay)
 
     @broker.subscriber(
         get_task_queue(config),
@@ -92,53 +187,45 @@ def create_worker(config: Config) -> AsgiFastStream:
         executor: Annotated[ThreadPoolExecutor, Context()],
         model: Annotated[LoadedModel, Context()],
     ) -> None:
-        try:
-            task = TaskMessage.model_validate_json(message.body)
-        except ValidationError as error:
-            await dead_letter(message, str(error))
-            return
-
-        response = None
-        attempt = 0
-        while True:
+        identifier = message.headers.get("task_id") or message.message_id or str(uuid4())
+        with (
+            task_context(identifier),
+            operation(
+                "process",
+                context=propagate.extract(message.headers),
+                kind=trace.SpanKind.CONSUMER,
+            ) as span,
+        ):
+            instruments.inflight.add(1)
             try:
-                if await get_result(engine, task.task_id) is not None:
-                    logger.info(
-                        "task already completed", extra={"fields": {"task_id": str(task.task_id)}}
-                    )
+                try:
+                    task = TaskMessage.model_validate_json(message.body)
+                except ValidationError as error:
+                    record_error(span, error)
+                    instruments.processed.add(1, {"result": "error"})
+                    with attempt_context(1):
+                        logger.error("invalid task", exc_info=safe_exception(error))
+                        await dead_letter(message, "ValidationError")
                     return
-                if response is None:
-                    attempt = await next_attempt(engine, task.task_id)
-                    if attempt > config.max_attempts:
-                        await dead_letter(message, "attempt limit reached (including redeliveries)")
-                        return
-                    try:
-                        response = await asyncio.get_running_loop().run_in_executor(
-                            executor, predict, task, model, config.inference_delay
-                        )
-                    except Exception as error:
-                        logger.exception("inference failed", extra={"fields": {"attempt": attempt}})
-                        if attempt >= config.max_attempts:
-                            await dead_letter(message, str(error))
-                            return
-                        await asyncio.sleep(config.retry_delay)
-                        continue
-                await save_result(engine, task.task_id, response)
-                logger.info(
-                    "task completed",
-                    extra={
-                        "fields": {
-                            "task_id": str(task.task_id),
-                            "attempt": attempt,
-                            "processing_ms": response.processing_ms,
-                            "total_ms": response.total_ms,
-                        }
-                    },
-                )
-                return
-            except (SQLAlchemyError, OSError, TimeoutError):
-                logger.exception("storage unavailable; retrying")
-                await asyncio.sleep(config.retry_delay)
+                with task_context(str(task.task_id)):
+                    span.set_attribute("task.id", str(task.task_id))
+                    if message.raw_message.redelivered:
+                        instruments.redeliveries.add(1)
+                    age = max(0, (datetime.now(UTC) - task.submitted_at).total_seconds())
+                    span.set_attribute("messaging.message.age_seconds", age)
+                    instruments.queue_wait.record(age)
+                    logger.info("task started")
+                    await process_task(task, message, engine, executor, model)
+            finally:
+                instruments.inflight.add(-1)
+
+    @app.on_shutdown
+    async def stopping() -> None:
+        logger.info("graceful shutdown started")
+
+    @app.after_shutdown
+    async def stopped() -> None:
+        await asyncio.to_thread(shutdown_telemetry)
 
     return app
 
@@ -146,4 +233,5 @@ def create_worker(config: Config) -> AsgiFastStream:
 def worker_factory() -> AsgiFastStream:
     config = get_config()
     setup_logging(config.log_level)
+    setup_telemetry("worker", config.inference_delay, config.rabbitmq_queue_max_length)
     return create_worker(config)

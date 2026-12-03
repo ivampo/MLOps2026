@@ -18,6 +18,10 @@ def test_training_registry_and_alias_switch(tmp_path: Path, monkeypatch: pytest.
     tracking_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
     monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
     monkeypatch.chdir(tmp_path)
+    client = MlflowClient(tracking_uri=tracking_uri)
+    client.create_experiment(
+        get_config().mlflow_experiment_name, artifact_location=(tmp_path / "artifacts").as_uri()
+    )
     selected = train()
     config = get_config()
     client = MlflowClient(tracking_uri=tracking_uri)

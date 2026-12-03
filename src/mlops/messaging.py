@@ -1,12 +1,14 @@
 import asyncio
 import logging
 
-from aio_pika.exceptions import AMQPException
+from aio_pika.exceptions import AMQPException, DeliveryError
 from faststream.rabbit import Channel, RabbitBroker, RabbitQueue
 from faststream.rabbit.schemas.queue import ClassicQueueArgs
 from faststream.security import SASLPlaintext
+from opentelemetry import trace
 
 from mlops.config import Config
+from mlops.telemetry import instruments, message_headers, operation
 
 logger = logging.getLogger(__name__)
 PUBLISH_ERRORS = (AMQPException, OSError, TimeoutError)
@@ -58,17 +60,38 @@ async def publish_with_retry(
     delay = config.retry_delay
     while True:
         try:
-            await broker.publish(
-                body,
-                queue=queue,
-                persist=True,
-                mandatory=True,
-                message_id=message_id,
-                headers=headers,
-                timeout=config.publish_timeout,
-            )
+            await publish(broker, config, body, queue=queue, message_id=message_id, headers=headers)
             return
-        except PUBLISH_ERRORS:
-            logger.debug("publish deferred", extra={"fields": {"queue": queue}})
-            await asyncio.sleep(delay)
+        except PUBLISH_ERRORS as error:
+            if queue == config.rabbitmq_queue and isinstance(error, DeliveryError):
+                instruments.rejected.add(1)
+            logger.warning("publish deferred; waiting", extra={"fields": {"queue": queue}})
+            with operation("source.wait" if queue == config.rabbitmq_queue else "dlq.wait") as span:
+                span.add_event("publish.retry", {"error.type": type(error).__name__})
+                started = asyncio.get_running_loop().time()
+                await asyncio.sleep(delay)
+                if queue == config.rabbitmq_queue:
+                    instruments.wait.add(asyncio.get_running_loop().time() - started)
             delay = min(delay * 2, 0.5)
+
+
+async def publish(
+    broker: RabbitBroker,
+    config: Config,
+    body: dict | bytes,
+    *,
+    queue: str,
+    message_id: str,
+    headers: dict | None = None,
+) -> None:
+    with operation("publish", kind=trace.SpanKind.PRODUCER):
+        await broker.publish(
+            body,
+            queue=queue,
+            persist=True,
+            mandatory=True,
+            message_id=message_id,
+            correlation_id=message_id,
+            headers=message_headers(message_id, headers),
+            timeout=config.publish_timeout,
+        )
