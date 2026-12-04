@@ -17,6 +17,7 @@ def test_postgres_password_with_special_characters():
 def test_tracking_server_configuration(monkeypatch):
     server = Mock()
     monkeypatch.setattr("mlops.tracking.server", server)
+    monkeypatch.setattr("mlops.tracking.configure_mlflow_ui", Mock())
     main()
     args = server.call_args.kwargs["args"]
     backend = make_url(args[args.index("--backend-store-uri") + 1])

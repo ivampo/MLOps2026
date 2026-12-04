@@ -6,7 +6,7 @@ from sqlalchemy import URL
 
 
 class Config(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(env_file=(".env", ".env.agent"), extra="ignore")
 
     log_level: str = "INFO"
 
@@ -43,6 +43,12 @@ class Config(BaseSettings):
     retry_delay: float = Field(default=0.1, gt=0, allow_inf_nan=False)
     publish_timeout: float = Field(default=0.5, gt=0, allow_inf_nan=False)
     api_max_inflight: int = Field(default=32, ge=1)
+
+    agent_api_key: SecretStr = SecretStr("")
+    agent_base_url: str = "https://ftii.llm.actcognitive.org/v1"
+    agent_model: str = "bonsai2-27b"
+    agent_prometheus_url: str = "http://prometheus:9090"
+    agent_loki_url: str = "http://loki:3100"
 
     @property
     def postgres_dsn(self) -> URL:

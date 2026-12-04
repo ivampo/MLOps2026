@@ -1,9 +1,11 @@
 from mlflow.cli import server
 
 from mlops.config import get_config
+from mlops.ui import configure_mlflow_ui
 
 
 def main() -> None:
+    configure_mlflow_ui()
     config = get_config()
     backend = config.postgres_dsn.set(drivername="postgresql+psycopg")
     server(

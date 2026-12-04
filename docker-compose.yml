@@ -95,6 +95,10 @@ services:
 
   app:
     <<: *python
+    env_file:
+      - .env
+      - path: .env.agent
+        required: false
     environment:
       <<: *python-environment
       OTEL_SERVICE_NAME: api
@@ -106,7 +110,7 @@ services:
       rabbitmq:
         condition: service_healthy
     ports:
-      - "${APP_PORT:-8000}:8000"
+      - "${APP_BIND_HOST:-127.0.0.1}:${APP_PORT:-8000}:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=5)"]
       interval: 10s
