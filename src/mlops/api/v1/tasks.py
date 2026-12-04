@@ -17,13 +17,7 @@ router = APIRouter(tags=["tasks"])
 logger = logging.getLogger(__name__)
 
 
-@router.post("/tasks", status_code=202)
-async def submit_task(
-    payload: ProcessRequest,
-    request: Request,
-    response: Response,
-    idempotency_key: Annotated[UUID | None, Header()] = None,
-) -> TaskAccepted:
+async def enqueue_task(request: Request, task: TaskMessage) -> None:
     config = get_config()
     unavailable = HTTPException(
         status_code=503,
@@ -36,13 +30,8 @@ async def submit_task(
         logger.warning("API inflight limit reached; returning 503")
         raise unavailable from None
     try:
-        task = TaskMessage(
-            task_id=idempotency_key or uuid4(),
-            submitted_at=datetime.now(UTC),
-            samples=payload.samples,
-        )
-        try:
-            with task_context(str(task.task_id)):
+        with task_context(str(task.task_id)):
+            try:
                 async with asyncio.timeout(config.publish_timeout):
                     await publish(
                         request.app.state.broker,
@@ -51,15 +40,27 @@ async def submit_task(
                         queue=config.rabbitmq_queue,
                         message_id=str(task.task_id),
                     )
-                logger.info("task accepted")
-        except PUBLISH_ERRORS:
-            with task_context(str(task.task_id)):
+            except PUBLISH_ERRORS:
                 logger.warning("publish rejected or timed out; returning 503")
-            raise unavailable from None
-        response.headers["Location"] = f"/api/v1/tasks/{task.task_id}"
-        return TaskAccepted(task_id=task.task_id)
+                raise unavailable from None
+            logger.info("task accepted")
     finally:
         request.app.state.publish_slots.get_nowait()
+
+
+@router.post("/tasks", status_code=202)
+async def submit_task(
+    payload: ProcessRequest,
+    request: Request,
+    response: Response,
+    idempotency_key: Annotated[UUID | None, Header()] = None,
+) -> TaskAccepted:
+    task = TaskMessage(
+        task_id=idempotency_key or uuid4(), submitted_at=datetime.now(UTC), samples=payload.samples
+    )
+    await enqueue_task(request, task)
+    response.headers["Location"] = f"/api/v1/tasks/{task.task_id}"
+    return TaskAccepted(task_id=task.task_id)
 
 
 @router.get("/tasks/{task_id}")

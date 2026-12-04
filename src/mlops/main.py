@@ -5,9 +5,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from importlib.metadata import version as package_version
 
+import httpx
 from fastapi import FastAPI, Request, Response
 from opentelemetry import propagate, trace
 
+from mlops.agent import Agent
 from mlops.api import healthz, process, v1
 from mlops.config import get_config
 from mlops.db import get_engine
@@ -46,7 +48,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 }
             },
         )
-        yield
+        async with httpx.AsyncClient(timeout=30, trust_env=False) as http:
+            app.state.agent = Agent(config, http)
+            yield
     finally:
         logger.info("graceful shutdown started")
         if hasattr(app.state, "model_cache"):
